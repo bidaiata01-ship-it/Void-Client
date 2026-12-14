@@ -7,7 +7,6 @@ extends Control
 # WINDOWS
 # ==================================================
 
-# ضع Microsoft Application (Client) ID هنا.
 const MICROSOFT_CLIENT_ID: String = ""
 
 # ==================================================
@@ -24,6 +23,7 @@ const JavaManagerScript = preload("res://Scripts/java_manager.gd")
 const NativeLibrariesManagerScript = preload("res://Scripts/native_libraries_manager.gd")
 const GameArgumentsScript = preload("res://Scripts/game_arguments.gd")
 const AuthenticationManagerScript = preload("res://Scripts/authentication_manager.gd")
+const OfflineManagerScript = preload("res://Scripts/offline_manager.gd")
 
 
 # ==================================================
@@ -41,6 +41,7 @@ var java_manager
 var native_libraries_manager
 var game_arguments_manager
 var authentication_manager
+var offline_manager
 
 
 # ==================================================
@@ -51,11 +52,13 @@ var pending_asset_version: String = ""
 
 var resource_download_running: bool = false
 var launch_after_resources: bool = false
+var launch_requested: bool = false
 
 var game_pid: int = -1
 var game_running: bool = false
 
 var current_session: Dictionary = {}
+var current_auth_mode: String = "Offline"
 
 
 # ==================================================
@@ -114,6 +117,8 @@ func initialize_systems() -> void:
 
 	authentication_manager.client_id = MICROSOFT_CLIENT_ID
 
+	offline_manager = OfflineManagerScript.new()
+
 	game_arguments_manager = GameArgumentsScript.new()
 
 	launcher_ui = LauncherUIScript.new()
@@ -124,7 +129,8 @@ func initialize_systems() -> void:
 	launcher_ui.setup(
 		settings,
 		version_manager,
-		download_manager
+		download_manager,
+		self
 	)
 
 
@@ -134,95 +140,30 @@ func initialize_systems() -> void:
 
 func connect_systems() -> void:
 
-	# LIBRARIES
+	library_manager.status_changed.connect(_on_library_status)
+	library_manager.progress_changed.connect(_on_library_progress)
+	library_manager.libraries_completed.connect(_on_libraries_completed)
+	library_manager.libraries_failed.connect(_on_libraries_failed)
 
-	library_manager.status_changed.connect(
-		_on_library_status
-	)
+	assets_manager.status_changed.connect(_on_assets_status)
+	assets_manager.progress_changed.connect(_on_assets_progress)
+	assets_manager.assets_completed.connect(_on_assets_completed)
+	assets_manager.assets_failed.connect(_on_assets_failed)
 
-	library_manager.progress_changed.connect(
-		_on_library_progress
-	)
+	java_manager.java_detected.connect(_on_java_detected)
+	java_manager.java_status_changed.connect(_on_java_status)
+	java_manager.java_failed.connect(_on_java_failed)
 
-	library_manager.libraries_completed.connect(
-		_on_libraries_completed
-	)
+	native_libraries_manager.status_changed.connect(_on_native_status)
+	native_libraries_manager.progress_changed.connect(_on_native_progress)
+	native_libraries_manager.natives_completed.connect(_on_natives_completed)
+	native_libraries_manager.natives_failed.connect(_on_natives_failed)
 
-	library_manager.libraries_failed.connect(
-		_on_libraries_failed
-	)
-
-	# ASSETS
-
-	assets_manager.status_changed.connect(
-		_on_assets_status
-	)
-
-	assets_manager.progress_changed.connect(
-		_on_assets_progress
-	)
-
-	assets_manager.assets_completed.connect(
-		_on_assets_completed
-	)
-
-	assets_manager.assets_failed.connect(
-		_on_assets_failed
-	)
-
-	# JAVA
-
-	java_manager.java_detected.connect(
-		_on_java_detected
-	)
-
-	java_manager.java_status_changed.connect(
-		_on_java_status
-	)
-
-	java_manager.java_failed.connect(
-		_on_java_failed
-	)
-
-	# NATIVES
-
-	native_libraries_manager.status_changed.connect(
-		_on_native_status
-	)
-
-	native_libraries_manager.progress_changed.connect(
-		_on_native_progress
-	)
-
-	native_libraries_manager.natives_completed.connect(
-		_on_natives_completed
-	)
-
-	native_libraries_manager.natives_failed.connect(
-		_on_natives_failed
-	)
-
-	# AUTHENTICATION
-
-	authentication_manager.status_changed.connect(
-		_on_auth_status
-	)
-
-	authentication_manager.device_code_received.connect(
-		_on_device_code_received
-	)
-
-	authentication_manager.login_completed.connect(
-		_on_login_completed
-	)
-
-	authentication_manager.login_failed.connect(
-		_on_login_failed
-	)
-
-	authentication_manager.logged_out.connect(
-		_on_logged_out
-	)
+	authentication_manager.status_changed.connect(_on_auth_status)
+	authentication_manager.device_code_received.connect(_on_device_code_received)
+	authentication_manager.login_completed.connect(_on_login_completed)
+	authentication_manager.login_failed.connect(_on_login_failed)
+	authentication_manager.logged_out.connect(_on_logged_out)
 
 
 # ==================================================
@@ -234,10 +175,8 @@ func start_login() -> void:
 	if authentication_manager.is_authenticating:
 		return
 
-	if MICROSOFT_CLIENT_ID.is_empty():
-		push_warning(
-			"[AUTH] Set MICROSOFT_CLIENT_ID in main.gd first."
-		)
+	if MICROSOFT_CLIENT_ID.strip_edges().is_empty():
+		push_warning("[AUTH] Set MICROSOFT_CLIENT_ID in main.gd first.")
 		return
 
 	authentication_manager.start_login()
@@ -269,15 +208,14 @@ func _on_login_completed(session: Dictionary) -> void:
 	print("[AUTH] Login successful.")
 	print("[AUTH] Username: ", session.get("username", ""))
 
-	# إذا كان المستخدم ضغط Play قبل تسجيل الدخول.
-	if launch_after_resources:
-		return
-
-	prepare_game_launch()
+	if launch_requested:
+		launch_requested = false
+		prepare_game_launch()
 
 
 func _on_login_failed(message: String) -> void:
 
+	launch_requested = false
 	launch_after_resources = false
 
 	push_warning("[AUTH] " + message)
@@ -293,6 +231,64 @@ func _on_logged_out() -> void:
 func logout() -> void:
 
 	authentication_manager.logout()
+
+
+# ==================================================
+# PLAY BUTTON ENTRY
+# ==================================================
+
+func on_play_pressed(
+	auth_mode: String = "Offline",
+	offline_username: String = "Player"
+) -> void:
+
+	if game_running:
+		push_warning("[VOID] Minecraft is already running.")
+		return
+
+	if resource_download_running:
+		push_warning("[VOID] Game resources are still being prepared.")
+		return
+
+	if authentication_manager.is_authenticating:
+		push_warning("[VOID] Authentication is already running.")
+		return
+
+	current_auth_mode = auth_mode
+
+	if auth_mode == "Offline":
+
+		var offline_result: Dictionary = offline_manager.create_session(
+			offline_username
+		)
+
+		if not offline_result.get("success", false):
+			push_warning(
+				"[OFFLINE] " + str(offline_result.get("error", "Unknown error"))
+			)
+			return
+
+		current_session = offline_result["session"]
+
+		print("[OFFLINE] Session created.")
+		print("[OFFLINE] Username: ", current_session["username"])
+		print("[OFFLINE] UUID: ", current_session["uuid"])
+
+		prepare_game_launch()
+		return
+
+	if auth_mode == "Microsoft":
+
+		if authentication_manager.is_logged_in():
+			current_session = authentication_manager.get_session()
+			prepare_game_launch()
+		else:
+			launch_requested = true
+			start_login()
+
+		return
+
+	push_warning("[VOID] Unknown authentication mode: " + auth_mode)
 
 
 # ==================================================
@@ -330,17 +326,12 @@ func get_saved_metadata(version_id: String) -> Dictionary:
 	if not FileAccess.file_exists(metadata_path):
 		return {}
 
-	var file = FileAccess.open(
-		metadata_path,
-		FileAccess.READ
-	)
+	var file = FileAccess.open(metadata_path, FileAccess.READ)
 
 	if file == null:
 		return {}
 
-	var data = JSON.parse_string(
-		file.get_as_text()
-	)
+	var data = JSON.parse_string(file.get_as_text())
 
 	file.close()
 
@@ -362,9 +353,7 @@ func download_selected_version() -> void:
 		push_warning("[VOID] Select a Minecraft version first.")
 		return
 
-	var version_data = version_manager.get_version_data(
-		version_id
-	)
+	var version_data = version_manager.get_version_data(version_id)
 
 	if version_data.is_empty():
 		push_warning("[VOID] Version information was not found.")
@@ -405,7 +394,7 @@ func start_asset_download(version_id: String) -> void:
 		return
 
 	if assets_manager.downloading:
-		push_warning("[VOID] Asset download already running.")
+		push_warning("[VOID] Assets are already downloading.")
 		return
 
 	assets_manager.start_download(metadata)
@@ -424,7 +413,7 @@ func start_native_download(version_id: String) -> void:
 		return
 
 	if native_libraries_manager.downloading:
-		push_warning("[VOID] Native download already running.")
+		push_warning("[VOID] Native libraries are already downloading.")
 		return
 
 	native_libraries_manager.start_download(metadata)
@@ -443,19 +432,19 @@ func start_resource_download(version_id: String) -> void:
 	var metadata = get_saved_metadata(version_id)
 
 	if metadata.is_empty():
-		push_warning("[VOID] Version metadata not found.")
+		_resource_failed("Version metadata not found.")
 		return
 
 	if library_manager.downloading:
-		push_warning("[VOID] Libraries are already downloading.")
+		_resource_failed("Libraries are already downloading.")
 		return
 
 	if native_libraries_manager.downloading:
-		push_warning("[VOID] Native libraries are already downloading.")
+		_resource_failed("Native libraries are already downloading.")
 		return
 
 	if assets_manager.downloading:
-		push_warning("[VOID] Assets are already downloading.")
+		_resource_failed("Assets are already downloading.")
 		return
 
 	resource_download_running = true
@@ -477,9 +466,7 @@ func _on_libraries_completed() -> void:
 	if not resource_download_running:
 		return
 
-	var metadata = get_saved_metadata(
-		pending_asset_version
-	)
+	var metadata = get_saved_metadata(pending_asset_version)
 
 	if metadata.is_empty():
 		_resource_failed("Version metadata disappeared.")
@@ -502,9 +489,7 @@ func _on_natives_completed(path: String) -> void:
 	if not resource_download_running:
 		return
 
-	var metadata = get_saved_metadata(
-		pending_asset_version
-	)
+	var metadata = get_saved_metadata(pending_asset_version)
 
 	if metadata.is_empty():
 		_resource_failed("Version metadata disappeared.")
@@ -536,7 +521,6 @@ func _on_assets_completed(asset_index: String) -> void:
 func _finish_resource_download() -> void:
 
 	resource_download_running = false
-
 	pending_asset_version = ""
 
 	print("================================")
@@ -558,9 +542,7 @@ func _resource_failed(message: String) -> void:
 	pending_asset_version = ""
 	launch_after_resources = false
 
-	push_warning(
-		"[VOID] Resource preparation failed: " + message
-	)
+	push_warning("[VOID] Resource preparation failed: " + message)
 
 
 # ==================================================
@@ -594,25 +576,15 @@ func build_classpath(metadata: Dictionary) -> String:
 		if typeof(artifact) != TYPE_DICTIONARY:
 			continue
 
-		var relative_path = str(
-			artifact.get("path", "")
-		)
+		var relative_path = str(artifact.get("path", ""))
 
-		if relative_path.is_empty():
+		if relative_path.is_empty() or relative_path.contains(".."):
 			continue
 
-		if relative_path.contains(".."):
-			continue
-
-		var library_path = (
-			"user://minecraft/libraries/" +
-			relative_path
-		)
+		var library_path = "user://minecraft/libraries/" + relative_path
 
 		if not FileAccess.file_exists(library_path):
-			push_warning(
-				"[CLASSPATH] Missing library: " + relative_path
-			)
+			push_warning("[CLASSPATH] Missing library: " + relative_path)
 			return ""
 
 		classpath_parts.append(
@@ -623,39 +595,13 @@ func build_classpath(metadata: Dictionary) -> String:
 
 
 # ==================================================
-# PLAY
-# ==================================================
-
-func on_play_pressed() -> void:
-
-	if game_running:
-		push_warning("[VOID] Minecraft is already running.")
-		return
-
-	if authentication_manager.is_authenticating:
-		return
-
-	if not authentication_manager.is_logged_in():
-
-		print("[VOID] Login required.")
-
-		launch_after_resources = true
-		start_login()
-		return
-
-	current_session = authentication_manager.get_session()
-
-	prepare_game_launch()
-
-
-# ==================================================
 # PREPARE GAME LAUNCH
 # ==================================================
 
 func prepare_game_launch() -> void:
 
 	if current_session.is_empty():
-		push_warning("[VOID] No authenticated session.")
+		push_warning("[VOID] No player session.")
 		return
 
 	var version_id = get_selected_version()
@@ -667,9 +613,7 @@ func prepare_game_launch() -> void:
 	var metadata = get_saved_metadata(version_id)
 
 	if metadata.is_empty():
-		push_warning(
-			"[VOID] Download this Minecraft version before launching."
-		)
+		push_warning("[VOID] Download this Minecraft version first.")
 		return
 
 	if not java_manager.is_java_ready:
@@ -695,7 +639,6 @@ func launch_game() -> void:
 		return
 
 	var version_id = get_selected_version()
-
 	var metadata = get_saved_metadata(version_id)
 
 	if metadata.is_empty():
@@ -703,7 +646,7 @@ func launch_game() -> void:
 		return
 
 	if current_session.is_empty():
-		push_warning("[VOID] Authentication session is missing.")
+		push_warning("[VOID] Player session is missing.")
 		return
 
 	if not java_manager.is_java_ready:
@@ -735,37 +678,22 @@ func launch_game() -> void:
 		push_warning("[VOID] Could not build Minecraft classpath.")
 		return
 
-	var natives_directory = (
-		native_libraries_manager.get_natives_path()
-	)
+	var natives_directory = native_libraries_manager.get_natives_path()
 
 	if natives_directory.is_empty():
 		push_warning("[VOID] Native libraries path is missing.")
 		return
 
-	var main_class = str(
-		metadata.get("mainClass", "")
-	)
+	var main_class = str(metadata.get("mainClass", ""))
 
 	if main_class.is_empty():
 		push_warning("[VOID] Minecraft mainClass is missing.")
 		return
 
-	var game_directory = ProjectSettings.globalize_path(
-		"user://minecraft"
-	)
-
-	var assets_directory = ProjectSettings.globalize_path(
-		"user://minecraft/assets"
-	)
-
-	var libraries_directory = ProjectSettings.globalize_path(
-		"user://minecraft/libraries"
-	)
-
-	var client_jar_absolute = ProjectSettings.globalize_path(
-		client_jar
-	)
+	var game_directory = ProjectSettings.globalize_path("user://minecraft")
+	var assets_directory = ProjectSettings.globalize_path("user://minecraft/assets")
+	var libraries_directory = ProjectSettings.globalize_path("user://minecraft/libraries")
+	var client_jar_absolute = ProjectSettings.globalize_path(client_jar)
 
 	var max_ram = settings.allocated_ram * 1024
 	var min_ram = mini(1024, max_ram)
@@ -798,29 +726,21 @@ func launch_game() -> void:
 
 	var arguments: PackedStringArray = []
 
-	arguments.append_array(
-		result["java_arguments"]
-	)
-
+	arguments.append_array(result["java_arguments"])
 	arguments.append("-cp")
 	arguments.append(result["classpath"])
 	arguments.append(main_class)
-
-	arguments.append_array(
-		result["game_arguments"]
-	)
+	arguments.append_array(result["game_arguments"])
 
 	print("================================")
 	print("[VOID] Starting Minecraft...")
 	print("[VOID] Version: ", version_id)
 	print("[VOID] Username: ", current_session["username"])
+	print("[VOID] Account: ", current_session.get("account_type", "Microsoft"))
 	print("[VOID] Java: ", java_executable)
 	print("================================")
 
-	game_pid = OS.create_process(
-		java_executable,
-		arguments
-	)
+	game_pid = OS.create_process(java_executable, arguments)
 
 	if game_pid <= 0:
 		game_pid = -1
@@ -846,9 +766,7 @@ func check_game_process() -> void:
 		return
 
 	if not OS.is_process_running(game_pid):
-
 		print("[VOID] Minecraft process has exited.")
-
 		game_running = false
 		game_pid = -1
 
@@ -863,12 +781,10 @@ func _process(_delta: float) -> void:
 # ==================================================
 
 func _on_library_status(message: String) -> void:
-
 	print("[LIBRARIES] ", message)
 
 
 func _on_library_progress(progress: float) -> void:
-
 	print("[LIBRARIES] ", snappedf(progress, 0.1), "%")
 
 
@@ -885,12 +801,10 @@ func _on_libraries_failed(message: String) -> void:
 # ==================================================
 
 func _on_assets_status(message: String) -> void:
-
 	print("[ASSETS] ", message)
 
 
 func _on_assets_progress(progress: float) -> void:
-
 	print("[ASSETS] ", snappedf(progress, 0.1), "%")
 
 
@@ -907,12 +821,10 @@ func _on_assets_failed(message: String) -> void:
 # ==================================================
 
 func _on_native_status(message: String) -> void:
-
 	print("[NATIVES] ", message)
 
 
 func _on_native_progress(progress: float) -> void:
-
 	print("[NATIVES] ", snappedf(progress, 0.1), "%")
 
 
@@ -928,10 +840,7 @@ func _on_natives_failed(message: String) -> void:
 # JAVA SIGNALS
 # ==================================================
 
-func _on_java_detected(
-	path: String,
-	version: int
-) -> void:
+func _on_java_detected(path: String, version: int) -> void:
 
 	print("[JAVA] Java detected!")
 	print("[JAVA] Path: ", path)
@@ -939,12 +848,10 @@ func _on_java_detected(
 
 
 func _on_java_status(message: String) -> void:
-
 	print("[JAVA] ", message)
 
 
 func _on_java_failed(message: String) -> void:
-
 	push_warning("[JAVA] " + message)
 
 
@@ -987,7 +894,6 @@ func test_resource_download() -> void:
 # ==================================================
 
 func test_java() -> void:
-
 	java_manager.detect_java()
 
 

@@ -1,3 +1,4 @@
+
 extends Control
 
 const BG = Color("#101116")
@@ -7,14 +8,16 @@ const ACCENT = Color("#7c5cff")
 var settings
 var versions
 var downloads
+var controller
 
 var content: VBoxContainer
 
 
-func setup(s, v, d):
+func setup(s, v, d, main_controller):
 	settings = s
 	versions = v
 	downloads = d
+	controller = main_controller
 
 	downloads.download_status_changed.connect(_on_download_status)
 	downloads.download_progress_changed.connect(_on_progress)
@@ -47,7 +50,7 @@ func build_interface():
 	sidebar.add_child(menu)
 
 	var logo = Label.new()
-	logo.text = "MINECRAFT"
+	logo.text = "VOID CLIENT"
 	logo.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	logo.add_theme_font_size_override("font_size", 24)
 	menu.add_child(logo)
@@ -93,6 +96,10 @@ func add_title(value: String):
 	content.add_child(label)
 
 
+# ==================================================
+# HOME
+# ==================================================
+
 func create_home():
 	add_title("Welcome Back!")
 
@@ -104,14 +111,61 @@ func create_home():
 	ram.text = "Allocated RAM: " + str(settings.allocated_ram) + " GB"
 	content.add_child(ram)
 
+	var account_title = Label.new()
+	account_title.text = "Account Type"
+	content.add_child(account_title)
+
+	var account_mode = OptionButton.new()
+	account_mode.add_item("Offline")
+	account_mode.add_item("Microsoft")
+	account_mode.custom_minimum_size.x = 240
+	content.add_child(account_mode)
+
+	var username_title = Label.new()
+	username_title.text = "Offline Username"
+	content.add_child(username_title)
+
+	var username = LineEdit.new()
+	username.placeholder_text = "Enter your Minecraft username"
+	username.text = "Player"
+	username.custom_minimum_size.x = 300
+	content.add_child(username)
+
+	var info = Label.new()
+	info.text = "Offline mode is for local play and servers that allow it."
+	info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	content.add_child(info)
+
+	var status = Label.new()
+	status.text = "Ready."
+	content.add_child(status)
+
 	var play = Button.new()
 	play.text = "PLAY MINECRAFT"
 	play.custom_minimum_size = Vector2(240, 55)
-	play.pressed.connect(func():
-		_show_message("Launch system is not ready yet.")
-	)
 	content.add_child(play)
 
+	play.pressed.connect(func():
+		var selected_mode = account_mode.get_item_text(
+			account_mode.selected
+		)
+
+		if selected_mode == "Offline" and username.text.strip_edges().is_empty():
+			status.text = "Enter a username first."
+			return
+
+		status.text = "Preparing Minecraft..."
+
+		controller.on_play_pressed(
+			selected_mode,
+			username.text.strip_edges()
+		)
+	)
+
+
+# ==================================================
+# VERSIONS
+# ==================================================
 
 func create_versions():
 	add_title("Version Manager")
@@ -201,7 +255,6 @@ func _fill_versions(dropdown: OptionButton, version_type: String):
 		return
 
 	var wanted = settings.selected_version
-
 	var index = list.find(wanted)
 
 	if index < 0:
@@ -218,6 +271,10 @@ func _fill_versions(dropdown: OptionButton, version_type: String):
 	settings.selected_version = dropdown.get_item_text(index)
 	settings.save_settings()
 
+
+# ==================================================
+# SETTINGS
+# ==================================================
 
 func create_settings():
 	add_title("Launcher Settings")
@@ -245,6 +302,10 @@ func create_settings():
 		settings.save_settings()
 	)
 
+
+# ==================================================
+# DOWNLOAD SIGNALS
+# ==================================================
 
 func _on_download_status(message):
 	print(message)
